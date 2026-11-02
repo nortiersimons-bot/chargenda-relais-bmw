@@ -1,0 +1,26 @@
+{
+  "name": "chargenda-relais-bmw",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Relais BMW CarData pour Chargenda, à déployer sur son propre compte Cloudflare.",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev"
+  },
+  "devDependencies": {
+    "wrangler": "^4.156.1"
+  },
+  "cloudflare": {
+    "bindings": {
+      "CLIENT_ID": {
+        "description": "Identifiant client BMW CarData (lettres et chiffres séparés par des tirets), créé sur le portail BMW : voir le tutoriel de Chargenda, partie A. / BMW CarData client ID, created on the BMW portal: see the Chargenda tutorial, part A."
+      },
+      "RELAY_KEY": {
+        "description": "Mot de passe long de votre choix (24 caractères ou plus), à coller aussi dans Chargenda (Réglages, Ma voiture, Clé du relais). L'appli peut en générer un avec « Générer une clé au hasard ». / A long password of your choice (24 characters or more), to paste into Chargenda too."
+      },
+      "CARDATA": {
+        "description": "Espace de stockage du relais, créé automatiquement : ne rien changer. / Relay storage, created automatically: leave as is."
+      }
+    }
+  }
+}
