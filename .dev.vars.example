@@ -1,2 +1,2 @@
-CLIENT_ID=
-RELAY_KEY=
+CLIENT_ID="identifiant-client-bmw-cardata"
+RELAY_KEY="mot-de-passe-long-de-24-caracteres-ou-plus"
