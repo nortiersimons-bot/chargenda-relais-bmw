@@ -414,6 +414,26 @@ async function notifier(env, message) {
   return n;
 }
 const texte = (s, n) => String(s == null ? '' : s).slice(0, n || 200);
+/* journal des décisions (lot B) : pour chaque message, « envoyée » ou « retenue » et pourquoi.
+   Des codes stables, que l'appli traduit : le relais n'écrit aucune phrase. 30 lignes, 7 jours, jamais de blocage. */
+const JOURNAL_MAX = 30, JOURNAL_JOURS = 7;
+async function noterJournal(env, lignes) {
+  if (!lignes || !lignes.length) return;
+  try {
+    const now = Date.now();
+    let l = await lire(env, 'push:journal');
+    l = (Array.isArray(l) ? l : []).filter((x) => x && x.t > now - JOURNAL_JOURS * 86400000);
+    for (const x of lignes) l.push(x);
+    await ecrire(env, 'push:journal', l.slice(-JOURNAL_MAX), JOURNAL_JOURS * 24 * 3600);
+  } catch (e) { /* le journal ne doit jamais empêcher une notification */ }
+}
+const ligneJournal = (ev, ok, code, plus) => {
+  const x = { t: Date.now(), id: texte(ev && ev.id, 60), kind: ev && ev.kind ? ev.kind : 'note', ok: !!ok, code };
+  if (ev && ev.at) x.prevu = ev.at;
+  return plus ? Object.assign(x, plus) : x;
+};
+/* pourquoi la voiture n'a pas pu être lue : quota BMW, compte déconnecté, ou autre panne */
+const codeLecture = (e) => (e && e.statut === 429 ? 'quota_bmw' : e && e.statut === 401 ? 'bmw_deconnecte' : 'voiture_illisible');
 async function verifierBatterieBasse(env, p) {
   if (p.soc == null) return;
   const plan = await lire(env, 'push:plan');
@@ -423,24 +443,59 @@ async function verifierBatterieBasse(env, p) {
   if (etat.basse === jour) return;
   etat.basse = jour;
   await ecrire(env, 'push:etat', etat, 7 * 24 * 3600);
-  await notifier(env, { title: plan.low.title, body: texte(plan.low.body).replace('{soc}', Math.round(p.soc)), tag: 'low' });
+  const n = await notifier(env, { title: plan.low.title, body: texte(plan.low.body).replace('{soc}', Math.round(p.soc)), tag: 'low' });
+  await noterJournal(env, [ligneJournal({ id: 'low-' + jour, kind: 'low' }, n > 0, n > 0 ? 'envoyee' : 'aucun_appareil', { soc: Math.round(p.soc), n })]);
+}
+/* fenêtre de nuit envoyée par l'appli : deux dates (début, fin) à moins de 14 h l'une de l'autre, la fin dans les 20 h qui suivent l'événement */
+function nuitValide(e, at) {
+  const de = Number(e && e.nuitDe), a = Number(e && e.matin);
+  const bon = Number.isFinite(de) && Number.isFinite(a) && a > de && a - de <= 14 * 3600000 && a > at && a <= at + 20 * 3600000;
+  return bon ? { de, a } : { de: 0, a: 0 };
 }
 /* plan reçu de l'appli : événements datés (branchement, début, fin de charge) et seuil de batterie basse */
 function planValide(b) {
-  const KINDS = ['plug', 'start', 'end', 'note'], now = Date.now();
+  const KINDS = ['plug', 'start', 'end', 'note', 'resume', 'semaine'], now = Date.now();
   const ev = (Array.isArray(b.events) ? b.events : []).slice(0, 30).map((e) => {
     const at = Number(e && e.at);
     if (!e || KINDS.indexOf(e.kind) < 0 || !Number.isFinite(at) || at < now - 3600000 || at > now + 8 * 86400000) return null;
     return {
       id: texte(e.id, 60), kind: e.kind, at, title: texte(e.title, 80), body: texte(e.body), body2: texte(e.body2),
       from: Number(e.from) || 0, target: Number(e.target) || 0, cap: Number(e.cap) || 0, eff: Number(e.eff) || 0.9, dec: e.dec === '.' ? '.' : ',',
+      /* « Recharge interrompue » : textes de remplacement quand la charge s'est arrêtée avant la cible */
+      titleX: texte(e.titleX, 80), bodyX: texte(e.bodyX),
+      /* nuit (lot A) : entre nuitDe et matin, le message est préparé à l'heure prévue mais envoyé à l'heure du matin */
+      nuitDe: nuitValide(e, at).de, matin: nuitValide(e, at).a,
     };
   }).filter(Boolean);
   const low = b.low && Number.isFinite(Number(b.low.min)) ? { min: Math.max(0, Math.min(100, Number(b.low.min))), title: texte(b.low.title, 80), body: texte(b.low.body) } : null;
   return { events: ev, low, at: now };
 }
+/* messages préparés la nuit, à envoyer le matin (la voiture a été lue à l'heure prévue : les kWh restent justes même si elle est repartie) */
+async function differer(env, id, at, msg) {
+  const l = ((await lire(env, 'push:diff')) || []).filter((m) => m.id !== id);
+  l.push({ id, at, msg });
+  await ecrire(env, 'push:diff', l.slice(-10), 2 * 24 * 3600);
+}
+async function tourDifferes(env) {
+  const l = await lire(env, 'push:diff');
+  if (!l || !l.length) return;
+  const now = Date.now();
+  const reste = l.filter((m) => m.at > now);
+  const dus = l.filter((m) => m.at <= now && m.at >= now - 3 * 3600000); // plus de 3 h de retard : on laisse tomber
+  if (reste.length !== l.length) await ecrire(env, 'push:diff', reste, 2 * 24 * 3600); // d'abord effacés, puis envoyés : jamais deux fois
+  const jr = [];
+  for (const m of l) {
+    if (m.at > now) continue;
+    const ev = { id: m.id, kind: (m.msg && m.msg.tag) || 'end', at: m.at };
+    if (dus.indexOf(m) < 0) { jr.push(ligneJournal(ev, false, 'trop_tard')); continue; }
+    const n = await notifier(env, m.msg);
+    jr.push(ligneJournal(ev, n > 0, n > 0 ? 'envoyee_matin' : 'aucun_appareil', { n }));
+  }
+  await noterJournal(env, jr);
+}
 /* passage du déclencheur Cron : envoie les notifications arrivées à échéance (vérifiées sur la voiture) */
 async function tourNotifications(env) {
+  await tourDifferes(env);
   const plan = await lire(env, 'push:plan');
   if (!plan || !plan.events || !plan.events.length) return;
   const abos = await lire(env, 'push:subs');
@@ -448,36 +503,55 @@ async function tourNotifications(env) {
   const etat = (await lire(env, 'push:etat')) || { faits: [] };
   const now = Date.now();
   let changePlan = false, changeEtat = false;
+  const jr = []; // journal du passage (lot B), écrit en une fois à la fin
+  try {
   for (const ev of plan.events) {
     if (etat.faits.indexOf(ev.id) >= 0 || ev.at > now) continue;
-    if (ev.at < now - 45 * 60000) { etat.faits.push(ev.id); changeEtat = true; continue; } // trop tard : on laisse tomber
-    let d = null;
-    /* « Notez la batterie » (6.0) : simple rappel, sans lire la voiture */
-    if (ev.kind !== 'note') { try { d = (await lireDonnees(env, false, true)).payload; } catch (e) { d = null; } }
+    if (ev.at < now - 45 * 60000) { etat.faits.push(ev.id); changeEtat = true; jr.push(ligneJournal(ev, false, 'trop_tard')); continue; } // trop tard : on laisse tomber
+    let d = null, lecture = '';
+    /* « Notez la batterie » (6.0), résumé du matin et récapitulatif du dimanche (8.5, lot E) : textes prêts, envoyés tels quels, sans lire la voiture */
+    if (ev.kind !== 'note' && ev.kind !== 'resume' && ev.kind !== 'semaine') { try { d = (await lireDonnees(env, false, true)).payload; } catch (e) { d = null; lecture = codeLecture(e); } }
     const msg = { title: ev.title, body: ev.body, tag: ev.kind };
-    let envoyer = true;
+    let envoyer = true, raison = '', inter = false;
     /* batterie déjà à la cible (plan devenu inutile) : ni « Branchez », ni « pas démarrée » */
     const pleine = !!(d && d.soc != null && ev.target && d.soc >= ev.target - 2);
-    if (ev.kind === 'plug') envoyer = !(d && (d.chg === true || d.plug === true)) && !pleine;
-    else if (ev.kind === 'start') {
+    if (ev.kind === 'plug') {
+      envoyer = !(d && (d.chg === true || d.plug === true)) && !pleine;
+      if (!envoyer) raison = d && d.chg === true ? 'deja_en_charge' : d && d.plug === true && !pleine ? 'deja_branchee' : 'batterie_pleine';
+    } else if (ev.kind === 'start') {
       envoyer = !!d && d.chg !== true && !pleine;
+      if (!envoyer) raison = !d ? lecture || 'voiture_illisible' : d.chg === true ? 'deja_en_charge' : 'batterie_pleine';
       if (envoyer && d.plug === false && ev.body2) msg.body = ev.body2;
     } else if (ev.kind === 'end') {
-      if (!d || d.soc == null) envoyer = false;
+      if (!d || d.soc == null) { envoyer = false; raison = lecture || 'voiture_illisible'; }
       else if (d.chg === true && d.soc < (ev.target || 80) - 1) {
         /* pas encore fini : nouvelle vérification dans 30 minutes (4 fois au plus) */
         if ((ev.essais || 0) < 4) { ev.at = now + 30 * 60000; ev.essais = (ev.essais || 0) + 1; changePlan = true; continue; }
-        envoyer = false;
+        envoyer = false; raison = 'charge_en_cours';
       } else {
         const kwh = Math.max(0, (d.soc - (ev.from || d.soc)) / 100 * (ev.cap || 0) / (ev.eff || 0.9));
-        if (kwh < 0.5) envoyer = false; // la batterie n'a pas monté : « pas démarrée » a déjà prévenu
-        msg.body = ev.body.replace('{soc}', Math.round(d.soc)).replace('{kwh}', kwh.toFixed(1).replace('.', ev.dec));
+        if (kwh < 0.5) { envoyer = false; raison = 'batterie_pas_montee'; } // la batterie n'a pas monté : « pas démarrée » a déjà prévenu
+        /* arrêtée loin de la cible (câble retiré, panne de borne…) : « interrompue » au lieu d'une fausse « terminée » */
+        const cible = ev.target || 80, coupee = d.chg !== true && d.soc < cible - 5 && !!ev.bodyX;
+        if (coupee && ev.titleX) msg.title = ev.titleX;
+        inter = coupee;
+        msg.body = (coupee ? ev.bodyX : ev.body).replace('{soc}', Math.round(d.soc)).replace('{target}', Math.round(cible)).replace('{kwh}', kwh.toFixed(1).replace('.', ev.dec));
       }
     }
     etat.faits.push(ev.id);
     changeEtat = true;
-    if (envoyer) await notifier(env, msg);
+    const plus = d && d.soc != null ? { soc: Math.round(d.soc) } : null;
+    if (inter && plus) plus.inter = 1; // « Recharge interrompue » au lieu de « terminée »
+    /* la nuit : message prêt, mais envoyé le matin */
+    if (envoyer && ev.kind === 'end' && ev.matin > now && now >= (ev.nuitDe || ev.matin)) {
+      await differer(env, ev.id, ev.matin, msg);
+      jr.push(ligneJournal(ev, true, 'differee', Object.assign({ matin: ev.matin }, plus)));
+    } else if (envoyer) {
+      const n = await notifier(env, msg);
+      jr.push(ligneJournal(ev, n > 0, n > 0 ? 'envoyee' : 'aucun_appareil', Object.assign({ n }, plus)));
+    } else jr.push(ligneJournal(ev, false, raison || 'voiture_illisible', plus));
   }
+  } finally { await noterJournal(env, jr); }
   if (changePlan) await ecrire(env, 'push:plan', plan, 9 * 24 * 3600);
   if (changeEtat) { etat.faits = etat.faits.slice(-120); await ecrire(env, 'push:etat', etat, 10 * 24 * 3600); }
 }
@@ -578,6 +652,12 @@ export default {
       }
       if (chemin === '/data' && request.method === 'GET') {
         return await lireVoiture(env, new URL(request.url).searchParams.get('fresh') === '1');
+      }
+      if (chemin === '/push/journal' && request.method === 'GET') {
+        const now = Date.now();
+        let l = await lire(env, 'push:journal');
+        l = (Array.isArray(l) ? l : []).filter((x) => x && Number.isFinite(x.t) && x.t > now - JOURNAL_JOURS * 86400000);
+        return json({ ok: true, journal: l.slice(-JOURNAL_MAX), now });
       }
       if (chemin === '/prix' && request.method === 'GET') return await prixMarche(env, new URL(request.url).searchParams);
       if (chemin === '/push/key' && request.method === 'GET') {
