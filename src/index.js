@@ -252,9 +252,9 @@ function normaliser(donnees) {
   const cible = T[CLE_CIBLE] ? nombre(T[CLE_CIBLE].value) : null;
   const odo = enKm(T[CLE_COMPTEUR]);
   const autonomie = enKm(T[CLE_AUTONOMIE]);
-  const instants = [CLE_SOC, CLE_COMPTEUR, CLE_ETAT]
-    .map((k) => (T[k] && T[k].timestamp ? Date.parse(T[k].timestamp) : NaN))
-    .filter((x) => Number.isFinite(x));
+  /* chaque valeur garde sa date : un ancien niveau ne passe plus pour récent */
+  const quand = (k) => { const t = T[k] && T[k].timestamp ? Date.parse(T[k].timestamp) : NaN; return Number.isFinite(t) ? t : null; };
+  const odoTs = quand(CLE_COMPTEUR), stTs = quand(CLE_ETAT);
   return {
     soc: soc != null && soc >= 0 && soc <= 100 ? soc : null,
     target: cible != null && cible >= 0 && cible <= 100 ? cible : null,
@@ -262,7 +262,9 @@ function normaliser(donnees) {
     plug: etatPrise(T[CLE_PRISE]),
     odo: odo != null && odo >= 0 ? Math.round(odo) : null,
     range: autonomie != null && autonomie >= 0 ? Math.round(autonomie) : null,
-    ts: instants.length ? Math.max(...instants) : null,
+    ts: (soc != null ? quand(CLE_SOC) : null) || odoTs || stTs,
+    odoTs,
+    stTs,
   };
 }
 
